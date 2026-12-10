@@ -27,6 +27,8 @@
         private RetryConfiguration _retryConfiguration;
         private LifeTime _sessionLifeTime;
         private SemaphoreSlim _recoverySemaphore = new(1, 1);
+        // The user the realtime socket was opened with; the server never changes it on a live socket.
+        private string _socketUserId;
 
         private ReactiveValue<ConnectionState> _state = new();
         private Subject<IApiNotification> _receivedNotifications = new();
@@ -1397,10 +1399,7 @@
         /// </summary>
         public async UniTask<NakamaLogoutResult> SignOutAsync()
         {
-            var isConnected = _state.Value != ConnectionState.Connected;
-
-            if (!isConnected) return NakamaLogoutResult.Success;
-
+            // Sign-out must drop the live socket too: a kept socket would still act as this user.
             var client = _connection.client.Value;
             var session = _connection.session.Value;
             var socket = _connection.socket.Value;
@@ -1430,6 +1429,7 @@
             }
 
             _state.Value = ConnectionState.Disconnected;
+            _socketUserId = null;
             _connection.Reset();
 
             return NakamaLogoutResult.Success;
@@ -1600,6 +1600,18 @@
 
             try
             {
+                // The server binds a socket to the user it was opened with. After an account
+                // switch, matches would reject the old identity, so reopen it with the new session.
+                if (socket.IsConnected && !string.Equals(_socketUserId, session.UserId, StringComparison.Ordinal))
+                {
+                    GameLog.Log("[NakamaService] Session user changed. Reconnecting the realtime socket.");
+                    // Disconnected keeps the Closed handler from recovering this socket in parallel.
+                    _state.Value = ConnectionState.Disconnected;
+                    _socketUserId = null;
+                    await socket.CloseAsync().AsUniTask();
+                    await UniTask.SwitchToMainThread();
+                }
+
                 if (!socket.IsConnected)
                 {
                     await socket.ConnectAsync(session).AsUniTask();
@@ -1613,6 +1625,7 @@
                 return false;
             }
 
+            _socketUserId = socket.IsConnected ? session.UserId : null;
             _state.Value = socket.IsConnected ? ConnectionState.Connected : ConnectionState.Disconnected;
             return socket.IsConnected;
         }
